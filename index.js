@@ -14,10 +14,16 @@ function tmp(ext) {
 }
 
 const hasMuPDF = (() => {
-  try { spawnSync('mutool', ['--version']); return true } catch { return false }
+  try {
+    const r = spawnSync('which', ['mutool'])
+    return r.status === 0
+  } catch { return false }
 })()
 const hasGS = (() => {
-  try { spawnSync('gs', ['--version']); return true } catch { return false }
+  try {
+    const r = spawnSync('which', ['gs'])
+    return r.status === 0
+  } catch { return false }
 })()
 
 console.log('Tools:', { hasMuPDF, hasGS })
