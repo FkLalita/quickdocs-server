@@ -67,7 +67,7 @@ app.post('/page-data', function (req, res) {
 
     // Build the mutool JS script using string concatenation (no nested template literals)
     var lines = []
-    lines.push('var doc = new Document(' + JSON.stringify(inFile) + ');')
+    lines.push('var doc = Document.openDocument(' + JSON.stringify(inFile) + ', "application/pdf");')
     lines.push('var page = doc.loadPage(' + pageIndex + ');')
     lines.push('var sText = page.toStructuredText("preserve-whitespace");')
     lines.push('print(sText.asJSON());')
@@ -170,7 +170,7 @@ app.post('/edit-text', function (req, res) {
 
     // Build script via string concatenation — avoids nested template literal bugs
     var lines = []
-    lines.push('var doc = new Document(' + JSON.stringify(inFile) + ');')
+    lines.push('var doc = Document.openDocument(' + JSON.stringify(inFile) + ', "application/pdf");')
     lines.push('var edits = ' + JSON.stringify(edits) + ';')
     lines.push('for (var i = 0; i < edits.length; i++) {')
     lines.push('  var e = edits[i];')
