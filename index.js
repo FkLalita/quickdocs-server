@@ -24,6 +24,114 @@ console.log('Tools:', { hasMuPDF, hasGS })
 
 app.get('/', (req, res) => res.json({ ok: true, tools: { hasMuPDF, hasGS } }))
 
+
+// ── /page-data ──────────────────────────────────────────────────────────────
+// Returns: { imageBase64, pageWidth, pageHeight, textBlocks: [{text,x,y,w,h,fontSize}] }
+// x,y,w,h are in IMAGE PIXELS (top-left origin) — no PDF math needed client-side
+app.post('/page-data', (req, res) => {
+  const { pdfBase64, pageIndex, dpi } = req.body
+  if (!pdfBase64) return res.status(400).json({ error: 'Missing pdfBase64' })
+
+  const inFile  = tmp('.pdf')
+  const pngFile = tmp('.png')
+  const jsFile  = tmp('.js')
+
+  try {
+    fs.writeFileSync(inFile, Buffer.from(pdfBase64, 'base64'))
+    if (!hasMuPDF) return res.json({ fallback: true, reason: 'mutool not installed' })
+
+    const resolution = dpi || 150
+    const pIdx = (pageIndex || 0) + 1   // mutool draw is 1-indexed
+
+    // Render page to PNG
+    const drawResult = spawnSync('mutool', [
+      'draw', '-r', String(resolution), '-o', pngFile,
+      inFile, String(pIdx)
+    ], { timeout: 30000 })
+
+    if (drawResult.status !== 0 || !fs.existsSync(pngFile)) {
+      throw new Error(drawResult.stderr || 'mutool draw failed')
+    }
+
+    // Get structured text with exact positions
+    const script = `
+var doc  = new Document(${JSON.stringify(inFile)});
+var page = doc.loadPage(${pageIndex || 0});
+var b    = page.getBounds();
+var sText = page.toStructuredText("preserve-whitespace");
+print(sText.asJSON());
+`
+    fs.writeFileSync(jsFile, script)
+    const textResult = spawnSync('mutool', ['run', jsFile], {
+      timeout: 30000, encoding: 'utf8', maxBuffer: 50 * 1024 * 1024,
+    })
+
+    if (textResult.status !== 0) throw new Error(textResult.stderr || 'text extraction failed')
+
+    const structJson = JSON.parse(textResult.stdout)
+    const pageWPdf    = structJson.bounds ? (structJson.bounds[2] - structJson.bounds[0]) : 595
+    const pageHPdf    = structJson.bounds ? (structJson.bounds[3] - structJson.bounds[1]) : 842
+
+    // Scale factor: PDF points → image pixels at chosen DPI
+    const scale = resolution / 72  // 72 PDF points = 1 inch, dpi = pixels per inch
+
+    const blocks = []
+    for (const block of (structJson.blocks || [])) {
+      for (const line of (block.lines || [])) {
+        // Combine spans into one block per line for simpler editing
+        let lineText = ''
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+        let fontSize = 12
+
+        for (const span of (line.spans || line.chars || [])) {
+          const txt = span.text || (line.spans ? '' : span.c) || ''
+          lineText += txt
+          const bbox = span.bbox
+          if (bbox) {
+            minX = Math.min(minX, bbox[0])
+            minY = Math.min(minY, bbox[1])
+            maxX = Math.max(maxX, bbox[2])
+            maxY = Math.max(maxY, bbox[3])
+          }
+          if (span.size) fontSize = span.size
+        }
+
+        if (!lineText.trim() || minX === Infinity) continue
+
+        // bbox is in PDF points from TOP-LEFT (mupdf structured text uses top-left origin)
+        blocks.push({
+          text:     lineText,
+          x:        Math.round(minX * scale),
+          y:        Math.round(minY * scale),
+          w:        Math.round((maxX - minX) * scale) + 4,
+          h:        Math.round((maxY - minY) * scale) + 4,
+          fontSize: Math.round(fontSize * scale),
+          // Keep raw PDF-space bbox for the save step — no client math needed
+          pdfBbox:  [minX, minY, maxX, maxY],
+        })
+      }
+    }
+
+    const imgBytes = fs.readFileSync(pngFile)
+
+    res.json({
+      imageBase64: imgBytes.toString('base64'),
+      pageWidthPdf:  pageWPdf,
+      pageHeightPdf: pageHPdf,
+      dpi: resolution,
+      textBlocks: blocks,
+    })
+
+  } catch (e) {
+    console.error('/page-data error:', e)
+    res.status(500).json({ error: e.message })
+  } finally {
+    for (const f of [inFile, pngFile, jsFile]) {
+      try { fs.unlinkSync(f) } catch {}
+    }
+  }
+})
+
 // ── /edit-text ────────────────────────────────────────────────────────────────
 app.post('/edit-text', (req, res) => {
   const { pdfBase64, edits } = req.body
@@ -52,40 +160,28 @@ var edits = ${JSON.stringify(edits)};
 for (var i = 0; i < edits.length; i++) {
   var e    = edits[i];
   var page = doc.loadPage(e.pageIndex);
-  var b    = page.getBounds();
-  var pageH = b[3] - b[1];
 
-  // Convert from PDF.js coords (pdfX, pdfBaseline from bottom)
-  // to MuPDF rect [x0, y0, x1, y1] where y0 is from top
-  var x0 = e.pdfX - 1;
-  var x1 = e.pdfX + e.pdfWidth + 4;
-  // pdfBaseline is from bottom in PDF space
-  // MuPDF y is from top: topY = pageH - pdfBaseline
-  var baselineFromTop = pageH - e.pdfBaseline;
-  var y0 = baselineFromTop - e.pdfFontSize * 1.1;  // above baseline (ascenders)
-  var y1 = baselineFromTop + e.pdfFontSize * 0.3;  // below baseline (descenders)
+  // e.pdfBbox = [minX, minY, maxX, maxY] in PDF points, TOP-LEFT origin
+  // (this is exactly what mutool's structured text returns — no conversion)
+  var x0 = e.pdfBbox[0] - 1;
+  var y0 = e.pdfBbox[1] - 1;
+  var x1 = e.pdfBbox[2] + 2;
+  var y1 = e.pdfBbox[3] + 2;
 
-  // Redact removes original text glyphs completely
   var annot = page.createAnnotation("Redact");
   annot.setRect([x0, y0, x1, y1]);
   annot.update();
+  page.applyRedactions(1, 0);
 
-  // Apply redaction — this ACTUALLY removes the glyphs from the PDF stream
-  page.applyRedactions(1, mupdf.PDFPage.REDACT_IMAGE_NONE);
-
-  // Add replacement text as FreeText annotation
-  // This uses the page's own coordinate system
   var ta = page.createAnnotation("FreeText");
   ta.setRect([x0, y0, x1, y1]);
   ta.setContents(e.newText);
-  // DefaultAppearance: font size in pts, black color
-  ta.setDefaultAppearance("Helv", e.pdfFontSize || 12, [0, 0, 0]);
+  ta.setDefaultAppearance("Helv", e.fontSize || 12, [0, 0, 0]);
   ta.update();
 }
 
-// Flatten annotations into content stream so they are permanent
 doc.save(${JSON.stringify(outFile)}, "garbage=compact,compress");
-`
+\`
 
     fs.writeFileSync(jsFile, script)
 
