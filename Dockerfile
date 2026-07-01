@@ -1,14 +1,17 @@
 FROM node:20-slim
 
+# Install LibreOffice + Ghostscript + Poppler utils
 RUN apt-get update && apt-get install -y \
-    mupdf-tools \
+    libreoffice \
     ghostscript \
+    poppler-utils \
+    fonts-liberation \
+    fonts-dejavu \
     --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
-# Verify tools installed — use `which` instead of --version
-# since mutool --version exits non-zero on some builds
-RUN which mutool && which gs && echo "Tools verified: mutool=$(which mutool) gs=$(which gs)"
+# Verify
+RUN which soffice && which gs && echo "Tools OK"
 
 WORKDIR /app
 COPY package*.json ./
