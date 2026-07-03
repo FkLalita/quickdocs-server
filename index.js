@@ -178,6 +178,48 @@ app.post('/compress', function (req, res) {
   }
 })
 
+app.post('/edit-text', function (req, res) {
+  const pdfBase64 = req.body.pdfBase64
+  const pageIndex = req.body.pageIndex
+  const edits = req.body.edits
+
+  if (!pdfBase64) return res.status(400).json({ error: 'Missing pdfBase64' })
+  if (typeof pageIndex !== 'number') return res.status(400).json({ error: 'Missing/invalid pageIndex' })
+  if (!Array.isArray(edits) || !edits.length) return res.status(400).json({ error: 'Missing edits array' })
+
+  const inFile = tmp('.pdf')
+
+  try {
+    fs.writeFileSync(inFile, Buffer.from(pdfBase64, 'base64'))
+
+    const job = JSON.stringify({
+      pdf_path: inFile,
+      page_index: pageIndex,
+      edits: edits
+    })
+
+    const r = spawnSync('python3', [path.join(__dirname, 'edit_text.py')], {
+      input: job,
+      timeout: 30000,
+      maxBuffer: 1024 * 1024 * 100, // 100MB
+      encoding: null // keep stdout as raw Buffer (binary PDF)
+    })
+
+    if (r.status !== 0) {
+      const stderr = r.stderr ? r.stderr.toString() : 'unknown error'
+      throw new Error('edit_text.py failed: ' + stderr)
+    }
+
+    const outBytes = r.stdout
+    res.json({ pdfBase64: outBytes.toString('base64') })
+  } catch (e) {
+    console.error('/edit-text error:', e.message)
+    res.status(500).json({ error: e.message })
+  } finally {
+    try { fs.unlinkSync(inFile) } catch (e) {}
+  }
+})
+
 const PORT = process.env.PORT || 10000
 app.listen(PORT, '0.0.0.0', function () {
   console.log('QuickDocs server on port ' + PORT)
