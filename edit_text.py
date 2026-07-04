@@ -1,6 +1,12 @@
+"""
+Font-preserving text edit for a single PDF page.
+Reads a JSON job from stdin, writes the edited PDF to stdout (binary).
+"""
 import sys
 import json
 import fitz  # PyMuPDF
+
+FALLBACK_ALIAS = "qd-fallback-helv"
 
 def find_span_font(page, rect):
     d = page.get_text("dict")
@@ -14,7 +20,7 @@ def find_span_font(page, rect):
 
 def extract_and_register_font(doc, page, fontname):
     """Try to extract the real embedded font bytes and register them on the doc.
-    Returns the fontname to use for insert_text, or None to fall back safely."""
+    Returns the fontname alias to use for insert_text, or None to fall back."""
     if not fontname:
         return None
     for f in page.get_fonts(full=True):
@@ -23,7 +29,6 @@ def extract_and_register_font(doc, page, fontname):
             try:
                 extracted = doc.extract_font(xref)
                 fontbuffer = extracted[-1]
-                # Guard: font may not be embeddable (base-14, non-embedded, etc.)
                 if not fontbuffer or len(fontbuffer) == 0:
                     return None
                 alias = f"F{xref}"
@@ -38,10 +43,23 @@ def extract_and_register_font(doc, page, fontname):
                 return None
     return None
 
+def ensure_fallback_font(page):
+    """Register a real buffer-backed Helvetica as the fallback, once per page.
+    Some PyMuPDF builds reject the bare 'helv' shorthand inside insert_text
+    and demand an explicit fontfile/fontbuffer — so we supply one directly."""
+    try:
+        buf = fitz.Font("helv").buffer
+        page.insert_font(fontname=FALLBACK_ALIAS, fontbuffer=buf)
+    except Exception as e:
+        print(f"ensure_fallback_font failed: {e}", file=sys.stderr)
+    return FALLBACK_ALIAS
+
 def main():
     job = json.load(sys.stdin.buffer)
     doc = fitz.open(job["pdf_path"])
     page = doc[job["page_index"]]
+
+    fallback_alias = ensure_fallback_font(page)
 
     for edit in job["edits"]:
         rect = fitz.Rect(edit["x"], edit["y"], edit["x"] + edit["w"], edit["y"] + edit["h"])
@@ -60,7 +78,7 @@ def main():
             (edit["x"], baseline_y),
             edit["new_text"],
             fontsize=size,
-            fontname=real_font_alias if real_font_alias else "helv",
+            fontname=real_font_alias if real_font_alias else fallback_alias,
             color=color,
         )
 
