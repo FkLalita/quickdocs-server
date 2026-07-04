@@ -9,11 +9,6 @@ import fitz  # PyMuPDF
 
 FALLBACK_ALIAS = "qd-fallback-sans"
 
-# Liberation Sans ships with the fonts-liberation apt package already
-# installed in the Dockerfile — metric-compatible with Arial/Helvetica.
-# Base-14 names like "helv" have NO real buffer (they're built into MuPDF's
-# engine, not files), so fitz.Font("helv").buffer returns nothing usable.
-# We need an actual font file on disk for insert_font/insert_text.
 FALLBACK_FONT_PATHS = [
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
@@ -32,7 +27,8 @@ def find_span_font(page, rect):
 
 def extract_and_register_font(doc, page, fontname):
     """Try to extract the real embedded font bytes and register them on the doc.
-    Returns the fontname alias to use for insert_text, or None to fall back."""
+    Must be called AFTER apply_redactions() — redaction can rewrite the page's
+    resource dict and drop fonts registered earlier in the same page."""
     if not fontname:
         return None
     for f in page.get_fonts(full=True):
@@ -56,7 +52,9 @@ def extract_and_register_font(doc, page, fontname):
     return None
 
 def ensure_fallback_font(page):
-    """Register a real file-backed sans font as the fallback, once per page."""
+    """Register a real file-backed sans font as the fallback.
+    Must be called AFTER apply_redactions() for the same reason as above —
+    call this fresh, right before each insert_text, not once up front."""
     for path in FALLBACK_FONT_PATHS:
         if os.path.exists(path):
             try:
@@ -73,18 +71,21 @@ def main():
     doc = fitz.open(job["pdf_path"])
     page = doc[job["page_index"]]
 
-    fallback_alias = ensure_fallback_font(page)
-    if fallback_alias is None:
-        raise RuntimeError("No usable fallback font found on server — cannot insert text safely")
-
     for edit in job["edits"]:
         rect = fitz.Rect(edit["x"], edit["y"], edit["x"] + edit["w"], edit["y"] + edit["h"])
 
+        # Look up the original font BEFORE redaction removes the text/spans
         orig_fontname, orig_size = find_span_font(page, rect)
-        real_font_alias = extract_and_register_font(doc, page, orig_fontname)
 
         page.add_redact_annot(rect, fill=(1, 1, 1))
         page.apply_redactions()
+
+        # Register fonts AFTER redaction — redaction can rewrite the page's
+        # resource dictionary, invalidating anything registered earlier.
+        real_font_alias = extract_and_register_font(doc, page, orig_fontname)
+        fallback_alias = ensure_fallback_font(page)
+        if not real_font_alias and not fallback_alias:
+            raise RuntimeError("No usable font (original or fallback) available for insert_text")
 
         color = tuple(edit.get("color", [0, 0, 0]))
         size = edit.get("font_size", orig_size or 11)
