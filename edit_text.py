@@ -3,10 +3,22 @@ Font-preserving text edit for a single PDF page.
 Reads a JSON job from stdin, writes the edited PDF to stdout (binary).
 """
 import sys
+import os
 import json
 import fitz  # PyMuPDF
 
-FALLBACK_ALIAS = "qd-fallback-helv"
+FALLBACK_ALIAS = "qd-fallback-sans"
+
+# Liberation Sans ships with the fonts-liberation apt package already
+# installed in the Dockerfile — metric-compatible with Arial/Helvetica.
+# Base-14 names like "helv" have NO real buffer (they're built into MuPDF's
+# engine, not files), so fitz.Font("helv").buffer returns nothing usable.
+# We need an actual font file on disk for insert_font/insert_text.
+FALLBACK_FONT_PATHS = [
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
 
 def find_span_font(page, rect):
     d = page.get_text("dict")
@@ -44,15 +56,17 @@ def extract_and_register_font(doc, page, fontname):
     return None
 
 def ensure_fallback_font(page):
-    """Register a real buffer-backed Helvetica as the fallback, once per page.
-    Some PyMuPDF builds reject the bare 'helv' shorthand inside insert_text
-    and demand an explicit fontfile/fontbuffer — so we supply one directly."""
-    try:
-        buf = fitz.Font("helv").buffer
-        page.insert_font(fontname=FALLBACK_ALIAS, fontbuffer=buf)
-    except Exception as e:
-        print(f"ensure_fallback_font failed: {e}", file=sys.stderr)
-    return FALLBACK_ALIAS
+    """Register a real file-backed sans font as the fallback, once per page."""
+    for path in FALLBACK_FONT_PATHS:
+        if os.path.exists(path):
+            try:
+                page.insert_font(fontname=FALLBACK_ALIAS, fontfile=path)
+                return FALLBACK_ALIAS
+            except Exception as e:
+                print(f"insert_font failed for fallback {path}: {e}", file=sys.stderr)
+                continue
+    print("FATAL: no fallback font file found on disk", file=sys.stderr)
+    return None
 
 def main():
     job = json.load(sys.stdin.buffer)
@@ -60,6 +74,8 @@ def main():
     page = doc[job["page_index"]]
 
     fallback_alias = ensure_fallback_font(page)
+    if fallback_alias is None:
+        raise RuntimeError("No usable fallback font found on server — cannot insert text safely")
 
     for edit in job["edits"]:
         rect = fitz.Rect(edit["x"], edit["y"], edit["x"] + edit["w"], edit["y"] + edit["h"])
