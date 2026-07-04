@@ -1,8 +1,3 @@
-#!/usr/bin/env python3
-"""
-Font-preserving text edit for a single PDF page.
-Reads a JSON job from stdin, writes the edited PDF to stdout (binary).
-"""
 import sys
 import json
 import fitz  # PyMuPDF
@@ -18,6 +13,8 @@ def find_span_font(page, rect):
     return None, None
 
 def extract_and_register_font(doc, page, fontname):
+    """Try to extract the real embedded font bytes and register them on the doc.
+    Returns the fontname to use for insert_text, or None to fall back safely."""
     if not fontname:
         return None
     for f in page.get_fonts(full=True):
@@ -26,11 +23,18 @@ def extract_and_register_font(doc, page, fontname):
             try:
                 extracted = doc.extract_font(xref)
                 fontbuffer = extracted[-1]
-                if fontbuffer:
-                    alias = f"F{xref}"
+                # Guard: font may not be embeddable (base-14, non-embedded, etc.)
+                if not fontbuffer or len(fontbuffer) == 0:
+                    return None
+                alias = f"F{xref}"
+                try:
                     page.insert_font(fontname=alias, fontbuffer=fontbuffer)
                     return alias
-            except Exception:
+                except Exception as insert_err:
+                    print(f"insert_font failed for {fontname}: {insert_err}", file=sys.stderr)
+                    return None
+            except Exception as extract_err:
+                print(f"extract_font failed for {fontname}: {extract_err}", file=sys.stderr)
                 return None
     return None
 
@@ -64,4 +68,8 @@ def main():
     sys.stdout.buffer.write(out)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        print(f"FATAL: {e}", file=sys.stderr)
+        sys.exit(1)
