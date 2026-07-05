@@ -220,6 +220,54 @@ app.post('/edit-text', function (req, res) {
   }
 })
 
+app.post('/export-flow-page', function (req, res) {
+  const pdfBase64 = req.body.pdfBase64
+  const pageIndex = req.body.pageIndex
+  const pageWidth = req.body.pageWidth
+  const pageHeight = req.body.pageHeight
+  const redactRect = req.body.redactRect
+  const layoutPages = req.body.layoutPages
+
+  if (!pdfBase64) return res.status(400).json({ error: 'Missing pdfBase64' })
+  if (typeof pageIndex !== 'number') return res.status(400).json({ error: 'Missing/invalid pageIndex' })
+  if (!redactRect) return res.status(400).json({ error: 'Missing redactRect' })
+  if (!Array.isArray(layoutPages) || !layoutPages.length) return res.status(400).json({ error: 'Missing layoutPages' })
+
+  const inFile = tmp('.pdf')
+
+  try {
+    fs.writeFileSync(inFile, Buffer.from(pdfBase64, 'base64'))
+
+    const job = JSON.stringify({
+      pdf_path: inFile,
+      page_index: pageIndex,
+      page_width: pageWidth,
+      page_height: pageHeight,
+      redact_rect: redactRect,
+      layout_pages: layoutPages,
+    })
+
+    const r = spawnSync('python3', [path.join(__dirname, 'export_flow_page.py')], {
+      input: job,
+      timeout: 30000,
+      maxBuffer: 1024 * 1024 * 100,
+      encoding: null
+    })
+
+    if (r.status !== 0) {
+      const stderr = r.stderr ? r.stderr.toString() : 'unknown error'
+      throw new Error('export_flow_page.py failed: ' + stderr)
+    }
+
+    res.json({ pdfBase64: r.stdout.toString('base64') })
+  } catch (e) {
+    console.error('/export-flow-page error:', e.message)
+    res.status(500).json({ error: e.message })
+  } finally {
+    try { fs.unlinkSync(inFile) } catch (e) {}
+  }
+})
+
 const PORT = process.env.PORT || 10000
 app.listen(PORT, '0.0.0.0', function () {
   console.log('QuickDocs server on port ' + PORT)
