@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-Exports a full-page reflow edit: samples the ORIGINAL page's real fonts at
-each segment's source location, redacts the page's content area, reinserts
-current (possibly reflowed) text using those real fonts where found, and
-inserts brand new PDF pages for any content that overflowed.
+Exports a full-page reflow edit: samples the ORIGINAL page's real font
+BYTES at each segment's source location (before anything is touched),
+redacts the page's content area, reinserts current (possibly reflowed)
+text using those cached real font bytes, and inserts brand new PDF pages
+for any content that overflowed.
+
+Key fix vs the previous version: font bytes are extracted and cached in
+memory ONCE, before redaction. We never try to re-look-up a font by name
+after redaction, because redaction deletes the original text — and once
+nothing references that font anymore, PyMuPDF can no longer find it via
+get_fonts(). The cached bytes are the only thing that survives.
 """
 import sys
 import os
@@ -31,8 +38,7 @@ def first_existing(paths):
     return None
 
 def find_font_at_point(page, x, y):
-    """Finds the font name in use at (x, y) on the ORIGINAL page, before any
-    redaction touches it. Returns the raw font name PyMuPDF reports, or None."""
+    """Finds the font name in use at (x, y) on the page, via a text-dict scan."""
     d = page.get_text("dict")
     point = fitz.Point(x, y)
     for block in d.get("blocks", []):
@@ -43,23 +49,10 @@ def find_font_at_point(page, x, y):
                     return span["font"]
     return None
 
-def sample_fonts_for_segments(page, segments):
-    """For each segment with orig_x/orig_y, look up the real font name in use
-    there on the ORIGINAL (pre-redaction) page. Returns segment index -> font
-    name (or None if no sample point or nothing found)."""
-    result = {}
-    for i, seg in enumerate(segments):
-        ox, oy = seg.get("orig_x"), seg.get("orig_y")
-        if ox is None or oy is None:
-            result[i] = None
-            continue
-        result[i] = find_font_at_point(page, ox, oy)
-    return result
-
-def extract_and_register_font(doc, page, fontname, alias_prefix):
-    """Extracts the real embedded font bytes for `fontname` (as found via
-    get_fonts) and registers it under a fresh alias. Returns the alias, or
-    None if extraction/registration isn't possible."""
+def extract_font_bytes(doc, page, fontname):
+    """Extracts the real embedded font BYTES for `fontname`, if findable and
+    embeddable. Returns raw bytes, or None. Must be called BEFORE redaction —
+    once the original text is gone, the font can no longer be located here."""
     if not fontname:
         return None
     for f in page.get_fonts(full=True):
@@ -68,15 +61,8 @@ def extract_and_register_font(doc, page, fontname, alias_prefix):
             try:
                 extracted = doc.extract_font(xref)
                 fontbuffer = extracted[-1]
-                if not fontbuffer or len(fontbuffer) == 0:
-                    return None
-                alias = f"{alias_prefix}{xref}"
-                try:
-                    page.insert_font(fontname=alias, fontbuffer=fontbuffer)
-                    return alias
-                except Exception as e:
-                    print(f"insert_font failed for {fontname}: {e}", file=sys.stderr)
-                    return None
+                if fontbuffer and len(fontbuffer) > 0:
+                    return fontbuffer
             except Exception as e:
                 print(f"extract_font failed for {fontname}: {e}", file=sys.stderr)
                 return None
@@ -94,15 +80,9 @@ def register_fallback_fonts(page):
         has_bold = True
     return has_bold
 
-def draw_segments(doc, page, segments, sampled_fonts, has_fallback_bold):
-    """sampled_fonts: dict segment-index -> raw original font name (or None).
-    Extraction of that font must happen on THIS page before it's redacted —
-    caller is responsible for calling this only once, before redaction, to
-    register aliases, then again after redaction to actually draw using
-    those already-registered aliases (registration and drawing are split
-    across the redaction boundary, same reasoning as edit_text.py)."""
-    for i, seg in enumerate(segments):
-        alias = seg.get("_resolved_alias")
+def draw_segments(page, segments, has_fallback_bold):
+    for seg in segments:
+        alias = seg.get("_alias")
         if not alias:
             alias = FALLBACK_BOLD_ALIAS if (seg.get("bold") and has_fallback_bold) else FALLBACK_REGULAR_ALIAS
         size = seg["font_size"]
@@ -126,16 +106,25 @@ def main():
     layout_pages = job["layout_pages"]
     first_page_segments = layout_pages[0]
 
-    # 1. BEFORE redaction: sample real fonts at each segment's original
-    # location, and extract+register them under fresh aliases while the
-    # original glyphs/font resources are still intact.
-    font_names = sample_fonts_for_segments(page, first_page_segments)
-    for i, seg in enumerate(first_page_segments):
-        alias = extract_and_register_font(doc, page, font_names.get(i), "qd-real-")
-        seg["_resolved_alias"] = alias  # None if extraction failed — falls back later
+    # 1. BEFORE redaction: sample the real font NAME at each segment's
+    # original location, then extract the actual font BYTES while the
+    # original text/resources are still intact. Cache bytes in memory,
+    # deduped by font name so we only extract each distinct font once.
+    bytes_cache = {}
+    for seg in first_page_segments:
+        ox, oy = seg.get("orig_x"), seg.get("orig_y")
+        if ox is None or oy is None:
+            seg["_font_bytes"] = None
+            continue
+        fname = find_font_at_point(page, ox, oy)
+        if fname is None:
+            seg["_font_bytes"] = None
+            continue
+        if fname not in bytes_cache:
+            bytes_cache[fname] = extract_font_bytes(doc, page, fname)
+        seg["_font_bytes"] = bytes_cache[fname]
 
-    # 2. NOW redact the original content area (this can rewrite the resource
-    # dict, so all extraction above had to happen first).
+    # 2. NOW redact the original content area.
     rect = fitz.Rect(
         job["redact_rect"]["x"],
         job["redact_rect"]["y"],
@@ -145,30 +134,40 @@ def main():
     page.add_redact_annot(rect, fill=(1, 1, 1))
     page.apply_redactions()
 
-    # 3. Register fallback fonts AFTER redaction too (same reasoning) —
-    # used for any segment whose real font extraction failed.
+    # 3. Register fallback fonts AFTER redaction (redaction can rewrite the
+    # resource dict, so registration must happen fresh here regardless).
     has_fallback_bold = register_fallback_fonts(page)
 
-    # Re-register the previously-extracted real fonts, since redaction may
-    # have invalidated them just like it would the fallback.
-    for i, seg in enumerate(first_page_segments):
-        if seg.get("_resolved_alias") and font_names.get(i):
-            # Re-extract+re-register now that redaction has settled — the
-            # xref-based alias from step 1 may no longer be valid post-redaction.
-            alias = extract_and_register_font(doc, page, font_names.get(i), "qd-real2-")
-            seg["_resolved_alias"] = alias
+    # 4. Register each distinct cached font buffer under a fresh alias, NOW
+    # (post-redaction) — using the bytes captured in step 1, never a lookup.
+    alias_by_bytes_id = {}
+    for seg in first_page_segments:
+        fbytes = seg.get("_font_bytes")
+        if not fbytes:
+            seg["_alias"] = None
+            continue
+        key = id(fbytes)
+        if key not in alias_by_bytes_id:
+            alias = f"qd-real-{len(alias_by_bytes_id)}"
+            try:
+                page.insert_font(fontname=alias, fontbuffer=fbytes)
+                alias_by_bytes_id[key] = alias
+            except Exception as e:
+                print(f"insert_font (real) failed: {e}", file=sys.stderr)
+                alias_by_bytes_id[key] = None
+        seg["_alias"] = alias_by_bytes_id[key]
 
-    draw_segments(doc, page, first_page_segments, font_names, has_fallback_bold)
+    draw_segments(page, first_page_segments, has_fallback_bold)
 
-    # 4. Insert brand new PDF pages for overflow content. These have no
-    # "original" page to sample fonts from, so they always use the fallback
-    # font — this is the expected, honest limitation for genuinely new pages.
+    # 5. Insert brand new PDF pages for overflow content. No "original" page
+    # exists to sample fonts from, so these always use the fallback font —
+    # an honest, permanent limitation for genuinely new pages.
     width = job["page_width"]
     height = job["page_height"]
     for i, segments in enumerate(layout_pages[1:], start=1):
         new_page = doc.new_page(pno=page_index + i, width=width, height=height)
         new_has_bold = register_fallback_fonts(new_page)
-        draw_segments(doc, new_page, segments, {}, new_has_bold)
+        draw_segments(new_page, segments, new_has_bold)
 
     out = doc.tobytes(garbage=4, deflate=True)
     sys.stdout.buffer.write(out)
